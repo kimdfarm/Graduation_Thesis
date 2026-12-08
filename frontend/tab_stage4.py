@@ -1,10 +1,17 @@
+import io
 import re
 from pathlib import Path
 from typing import Any
 import altair as alt
+import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import streamlit as st
 from ui_constants import EXPERIMENT_DIR
+
+# 한글 폰트 깨짐 방지 설정 (Windows/Mac/Linux 공용)
+plt.rcParams["font.family"] = ["Malgun Gothic", "AppleGothic", "Noto Sans CJK KR", "Noto Sans CJK JP", "sans-serif"]
+plt.rcParams["axes.unicode_minus"] = False
 
 ACADEMIC_REFERENCES = [
     {
@@ -157,11 +164,104 @@ def save_project_as_single_id(
     return proj_id
 
 
+def _format_condition_xaxis_label(idx: int, short_tag: str) -> str:
+    """논문 그림 2 스타일에 맞춰 X축 조건 라벨을 간결한 2줄 형식으로 변환합니다."""
+    tag = str(short_tag)
+    if "500" in tag and ("3" in tag or "데이터형" in tag):
+        return f"조건 {idx}\n(3분할·500·기준)"
+    if "모임" in tag or "1개" in tag:
+        return f"조건 {idx}\n(단일·모임형)"
+    if "공통" in tag:
+        return f"조건 {idx}\n(2000·공통형)"
+    if "비례" in tag:
+        return f"조건 {idx}\n(2000·비례형)"
+    clean_tag = tag if len(tag) <= 14 else tag[:13] + "…"
+    return f"조건 {idx}\n({clean_tag})"
+
+
+def _build_paper_fig2_chart(metrics_list: list[dict]) -> tuple[plt.Figure, bytes]:
+    """
+    논문 '그림 2. 4가지 실험 조건별 토큰 압축률·유지율 및 단계별 원자적 항목 손실 구성 비교'용
+    2분할 고해상도(300 DPI) 학술 차트 Figure와 PNG 바이트를 생성합니다.
+    """
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.8, 3.45), dpi=300)
+
+    conds = [_format_condition_xaxis_label(i + 1, m["short_tag"]) for i, m in enumerate(metrics_list)]
+    x = np.arange(len(conds))
+    w = 0.26
+
+    # (a) 조건별 압축률 및 원자적 항목 유지율 (%)
+    r_comp = [float(m["tcr_pct"]) for m in metrics_list]
+    r_map = [float(m["sub_ret_pct"]) for m in metrics_list]
+    r_final = [float(m["oo_pct"]) for m in metrics_list]
+
+    b1 = ax1.bar(x - w, r_comp, w, label="토큰 압축률 ($R_{comp}$)", color="#4E79A7")
+    b2 = ax1.bar(x, r_map, w, label="1차 유지율 ($R_{map}$)", color="#F28E2B")
+    b3 = ax1.bar(x + w, r_final, w, label="최종 일치율 ($R_{final}$)", color="#59A14F")
+
+    ax1.set_title("(a) 조건별 압축률 및 원자적 항목 유지율 (%)", fontsize=9.5, fontweight="bold", pad=10)
+    ax1.set_ylabel("비율 (%)", fontsize=8.5)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(conds, fontsize=7.5)
+    ax1.set_ylim(0, 108)
+    ax1.grid(axis="y", linestyle="--", alpha=0.4)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+    ax1.legend(fontsize=7.2, loc="upper center", ncol=2, frameon=True)
+
+    for bars in (b1, b2, b3):
+        for bar in bars:
+            h = bar.get_height()
+            ax1.text(
+                bar.get_x() + bar.get_width() / 2,
+                h + 1.5,
+                f"{h:.1f}",
+                ha="center",
+                va="bottom",
+                fontsize=6.6,
+                color="#222222",
+            )
+
+    # (b) 단계별 원자적 항목 손실 누적 구성 (건수)
+    c_final = np.array([int(m["oo_cnt"]) for m in metrics_list])
+    c_sec_loss = np.array([int(m["ox_cnt"]) for m in metrics_list])
+    c_pri_loss = np.array([int(m["xx_cnt"]) for m in metrics_list])
+    max_total = max(int((c_final + c_sec_loss + c_pri_loss).max()), 1)
+
+    w2 = 0.48
+    ax2.bar(x, c_final, w2, label="최종 일치 (O→O)", color="#2E7D32")
+    ax2.bar(x, c_sec_loss, w2, bottom=c_final, label="2차 추상화 손실 (O→X)", color="#F59E0B")
+    ax2.bar(x, c_pri_loss, w2, bottom=c_final + c_sec_loss, label="1차 요약 탈락 (X→X)", color="#CBD5E1")
+
+    ax2.set_title(f"(b) 단계별 원자적 항목(총 {max_total}건) 손실 구성", fontsize=9.5, fontweight="bold", pad=10)
+    ax2.set_ylabel("항목 수 (건)", fontsize=8.5)
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(conds, fontsize=7.5)
+    ax2.set_ylim(0, max_total * 1.28)
+    ax2.grid(axis="y", linestyle="--", alpha=0.4)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+    ax2.legend(fontsize=7.2, loc="upper center", ncol=2, frameon=True)
+
+    for i in range(len(x)):
+        if c_final[i] > max_total * 0.05:
+            ax2.text(x[i], c_final[i] / 2, f"{c_final[i]}", ha="center", va="center", fontsize=7.0, fontweight="bold", color="white")
+        else:
+            ax2.text(x[i], c_final[i] + max_total * 0.01, f"{c_final[i]}", ha="center", va="bottom", fontsize=7.0, fontweight="bold", color="#1B5E20")
+
+        if c_sec_loss[i] > 0:
+            ax2.text(x[i], c_final[i] + c_sec_loss[i] / 2, f"{c_sec_loss[i]}건", ha="center", va="center", fontsize=7.2, fontweight="bold", color="#1F2937")
+        if c_pri_loss[i] > 0:
+            ax2.text(x[i], c_final[i] + c_sec_loss[i] + c_pri_loss[i] / 2, f"{c_pri_loss[i]}건", ha="center", va="center", fontsize=7.2, color="#334155")
+
+    plt.tight_layout(pad=0.8)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=300, bbox_inches="tight", facecolor="white")
+    buf.seek(0)
+    return fig, buf.getvalue()
+
+
 def _alt_grouped_bar(df_long: pd.DataFrame, x_col: str, y_col: str, group_col: str, title: str, unit: str = ""):
-    """
-    막대 폭을 그룹 수에 맞춰 넓게 유지하고, 축·범례·제목·막대 라벨이 이미지 저장 시
-    잘리거나 맞닿지 않도록 넉넉한 여백(padding / titlePadding / labelPadding / offset)을 확보한 그룹 막대그래프입니다.
-    """
     is_float = pd.api.types.is_float_dtype(df_long[y_col])
     fmt = ",.2f" if is_float else ","
 
@@ -520,91 +620,53 @@ def _render_single_run_readable_card(m: dict) -> None:
 def _render_multi_run_thesis_figures(metrics_list: list[dict]) -> None:
     base = metrics_list[0]
 
-    st.markdown("#### 📈 그림 1. 무료 LLM 토큰 한도 내 대용량 데이터 수용 및 절감 비교")
-    c1_l, c1_r = st.columns(2)
+    # 1. 논문 [그림 2] 삽입용 2분할 학술 통합 차트 (흰 배경 · 300 DPI PNG 다운로드 지원)
+    st.markdown("#### 📊 논문 [그림 2] 삽입용 통합 차트 (압축률·유지율 및 원자적 항목 손실 구성)")
+    st.caption("그림 2. 4가지 실험 조건별 토큰 압축률·유지율 및 단계별 원자적 항목 손실 구성 비교")
 
-    with c1_l:
-        tok_long = []
-        for m in metrics_list:
-            tok_long.append({"단계": "1. 압축 전", "프로젝트ID": m["short_tag"], "토큰": m["raw_tok"]})
-            tok_long.append({"단계": "2. 할당 한도", "프로젝트ID": m["short_tag"], "토큰": m["budget_sum"]})
-            tok_long.append({"단계": "3. 압축 후", "프로젝트ID": m["short_tag"], "토큰": m["comp_tok"]})
-        st.altair_chart(
-            _alt_grouped_bar(pd.DataFrame(tok_long), "단계", "토큰", "프로젝트ID", "단계별 토큰 비교(압축 전·할당 한도·압축 후)", "tokens"),
-            use_container_width=True,
-        )
+    fig2, fig2_png = _build_paper_fig2_chart(metrics_list)
+    st.pyplot(fig2, use_container_width=True)
+    plt.close(fig2)
 
-    with c1_r:
-        saved_long = [
-            {"프로젝트ID": m["short_tag"], "지표": "실제 절감량", "토큰": m["saved_tok"]}
-            for m in metrics_list
-        ] + [
-            {"프로젝트ID": m["short_tag"], "지표": "압축 후 잔여", "토큰": m["comp_tok"]}
-            for m in metrics_list
-        ]
-        st.altair_chart(
-            _alt_grouped_bar(pd.DataFrame(saved_long), "프로젝트ID", "토큰", "지표", "프로젝트별 절감 토큰 vs 압축 후 잔여 토큰", "tokens"),
-            use_container_width=True,
-        )
-
-    with st.container(border=True):
-        st.markdown("**📚 그림 1 인용 논문 매핑 근거**")
-        st.markdown(
-            "- **[3] Lost in the Middle (TACL 2024):** 긴 문맥 중간부 근거 손실을 막기 위해 구조 보존형 청크 분할을 적용합니다.\n"
-            "- **[11] LLMLingua (EMNLP 2023) & [12] Selective Context (EMNLP 2023):** 무료 Groq 토큰 한도 내에 대용량 데이터를 수용하기 위해 원천 토큰을 축소(`절감 토큰량`)해 한도 안으로 넣는 과정을 보여줍니다."
-        )
-
-    st.markdown("#### 📊 그림 2. 압축률(TCR) 대비 원천 데이터 유지율(ERR_sub) 및 기준 대비 차이(%p)")
-    c2_l, c2_r = st.columns(2)
-
-    with c2_l:
-        rate_long = []
-        for m in metrics_list:
-            rate_long.append({"지표": "토큰 압축률(%)", "프로젝트ID": m["short_tag"], "비율": m["tcr_pct"]})
-            rate_long.append({"지표": "1차 유지율(%)", "프로젝트ID": m["short_tag"], "비율": m["sub_ret_pct"]})
-            rate_long.append({"지표": "최종 일치율(%)", "프로젝트ID": m["short_tag"], "비율": m["oo_pct"]})
-        st.altair_chart(
-            _alt_grouped_bar(pd.DataFrame(rate_long), "지표", "비율", "프로젝트ID", "압축률 vs 데이터 유지율(%)", "%"),
-            use_container_width=True,
-        )
-
-    with c2_r:
-        diff_long = []
-        for m in metrics_list:
-            diff_long.append({"프로젝트ID": m["short_tag"], "구분": "압축률 차이(%p)", "차이": round(m["tcr_pct"] - base["tcr_pct"], 2)})
-            diff_long.append({"프로젝트ID": m["short_tag"], "구분": "1차 유지율 차이(%p)", "차이": round(m["sub_ret_pct"] - base["sub_ret_pct"], 2)})
-        st.altair_chart(
-            _alt_grouped_bar(pd.DataFrame(diff_long), "프로젝트ID", "차이", "구분", f"기준({base['short_tag']}) 대비 격차(%p)", "%p"),
-            use_container_width=True,
-        )
+    st.download_button(
+        label="⬇️ 논문 [그림 2] 고해상도 이미지 다운로드 (fig2_results.png, 300 DPI)",
+        data=fig2_png,
+        file_name="fig2_results.png",
+        mime="image/png",
+        key="dl_paper_fig2_png",
+    )
 
     with st.container(border=True):
         st.markdown("**📚 그림 2 인용 논문 매핑 근거**")
         st.markdown(
-            "- **[4] Chain of Density (2023) & [13] LongLLMLingua (ACL 2024):** 압축률(`TCR`)을 높일 때 유지율(`ERR_sub`)이 어떻게 달라지는지 트레이드오프를 비교합니다.\n"
-            "- **[8] RAGAS (EACL 2024):** 압축 결과가 원천 데이터에 충실한지 비율 격차(`%p`)로 검증합니다."
-        )
-
-    st.markdown("#### 🔍 그림 3. 원천 원자적 항목의 단계별 유지 · 1차 탈락 · 2차 추상화 건수")
-    item_long = []
-    for m in metrics_list:
-        item_long.append({"상태": "1차 통과(서브 O)", "프로젝트ID": m["short_tag"], "건수": m["sub_o_cnt"]})
-        item_long.append({"상태": "최종 일치(O→O)", "프로젝트ID": m["short_tag"], "건수": m["oo_cnt"]})
-        item_long.append({"상태": "1차 탈락(X→X)", "프로젝트ID": m["short_tag"], "건수": m["xx_cnt"]})
-        item_long.append({"상태": "2차 추상화(O→X)", "프로젝트ID": m["short_tag"], "건수": m["ox_cnt"]})
-
-    st.altair_chart(
-        _alt_grouped_bar(pd.DataFrame(item_long), "상태", "건수", "프로젝트ID", "원자적 항목 상태별 건수 비교", "개"),
-        use_container_width=True,
-    )
-
-    with st.container(border=True):
-        st.markdown("**📚 그림 3 인용 논문 매핑 근거**")
-        st.markdown(
+            "- **[4] Chain of Density (2023) & [13] LongLLMLingua (ACL 2024):** 압축률(`R_comp`)을 높일 때 1차 유지율(`R_map`)이 어떻게 달라지는지 트레이드오프를 비교합니다.\n"
             "- **[14] FActScore (EMNLP 2023):** 원자적 사실(`Atomic Facts`) 단위 생존 건수(`서브 O`, `O→O`)를 집계합니다.\n"
-            "- **[12] Selective Context & [16] FRANK (NAACL 2021):** 1차 압축 단계에서 걸러진 항목(`X→X`)과 2차 종합 요약에서 추상화된 항목(`O→X`)을 구분합니다.\n"
-            "- **[15] SummaC (TACL 2022):** 1차 보존 항목이 최종 카드에서 고수준 문장으로 합쳐지며 원문 문자열과 달라지는 전환(`O→X`)을 해석합니다."
+            "- **[12] Selective Context & [15] SummaC (TACL 2022) & [16] FRANK (NAACL 2021):** 1차 압축 단계 탈락(`X→X`)과 Reduce 2차 추상화 손실(`O→X`)을 분리해 해석합니다."
         )
+
+    # 2. 세부 검증용 보조 인터랙티브 차트 (토큰 절감량 & 기준 대비 %p 격차)
+    with st.expander("🔎 세부 보조 차트 보기 (단계별 토큰 수용량 · 기준 대비 %p 격차)", expanded=False):
+        c1_l, c1_r = st.columns(2)
+        with c1_l:
+            tok_long = []
+            for m in metrics_list:
+                tok_long.append({"단계": "1. 압축 전", "프로젝트ID": m["short_tag"], "토큰": m["raw_tok"]})
+                tok_long.append({"단계": "2. 할당 한도", "프로젝트ID": m["short_tag"], "토큰": m["budget_sum"]})
+                tok_long.append({"단계": "3. 압축 후", "프로젝트ID": m["short_tag"], "토큰": m["comp_tok"]})
+            st.altair_chart(
+                _alt_grouped_bar(pd.DataFrame(tok_long), "단계", "토큰", "프로젝트ID", "단계별 토큰 비교(압축 전·할당 한도·압축 후)", "tokens"),
+                use_container_width=True,
+            )
+
+        with c1_r:
+            diff_long = []
+            for m in metrics_list:
+                diff_long.append({"프로젝트ID": m["short_tag"], "구분": "압축률 차이(%p)", "차이": round(m["tcr_pct"] - base["tcr_pct"], 2)})
+                diff_long.append({"프로젝트ID": m["short_tag"], "구분": "1차 유지율 차이(%p)", "차이": round(m["sub_ret_pct"] - base["sub_ret_pct"], 2)})
+            st.altair_chart(
+                _alt_grouped_bar(pd.DataFrame(diff_long), "프로젝트ID", "차이", "구분", f"기준({base['short_tag']}) 대비 격차(%p)", "%p"),
+                use_container_width=True,
+            )
 
 
 def render_stage4() -> None:
@@ -668,19 +730,19 @@ def render_stage4() -> None:
         "2차추상화_O→X(%)": f"{m_single['ox_cnt']} ({m_single['ox_pct']}%)",
     }])
 
-    st.markdown("#### 📊 논문 Table 2 수록용 요약표 (수용량 vs. 데이터 유지율)")
+    st.markdown("#### 📊 논문 표 1 수록용 요약표 (수용량 vs. 데이터 유지율)")
     st.dataframe(export_df, width="stretch", hide_index=True)
 
     st.download_button(
-        f"⬇️ [{proj_id}] 논문 Table 2 비교표 CSV 다운로드",
+        f"⬇️ [{proj_id}] 논문 표 1 비교표 CSV 다운로드",
         data=export_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name=f"thesis_table2_{proj_id}.csv",
+        file_name=f"thesis_table1_{proj_id}.csv",
         mime="text/csv",
-        key=f"dl_thesis_table2_{sel_proj}",
+        key=f"dl_thesis_table1_{sel_proj}",
     )
 
     st.divider()
-    st.subheader("4-2. 전체 프로젝트 교차 비교 그래프 (프로젝트명 단일 ID 기준) 및 논문 매핑")
+    st.subheader("4-2. 전체 프로젝트 교차 비교 그래프 (논문 그림 2 생성) 및 논문 매핑")
 
     all_folders = list(catalog.keys())
     if len(all_folders) < 2:
@@ -688,9 +750,9 @@ def render_stage4() -> None:
         return
 
     selected_folders = st.multiselect(
-        "비교할 프로젝트 선택 (1번 선택 프로젝트가 격차 비교의 기준이 됩니다)",
+        "비교할 프로젝트 선택 (조건 1 → 조건 2 → 조건 3 → 조건 4 순서로 선택 시 논문 그림 2와 동일하게 정렬됩니다)",
         options=all_folders,
-        default=all_folders[: min(3, len(all_folders))],
+        default=all_folders[: min(4, len(all_folders))],
         format_func=lambda f: catalog[f]["proj_id"],
         key="stage4_global_multi_compare",
     )
